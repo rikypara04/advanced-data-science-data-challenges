@@ -1,0 +1,313 @@
+---
+title: "159 Countries, One Atmosphere"
+author: "Riccardo Paravano"
+output:
+  prettydoc::html_pretty:
+    theme: cayman
+editor_options:
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = FALSE,python.reticulate = FALSE,echo = TRUE,eval = TRUE,message = FALSE,warning = FALSE,fig.align = "center",fig.width = 10,fig.height = 6)
+```
+
+## Introduction
+
+This project analyses the national carbon dioxide emissions and transforms the results into a cumulative audiovisual artwork.
+
+A globe presents the eligible countries from lower to higher mean annual emissions. When a country reaches the front, its values appear and a cloud forms above it. Every cloud remains visible, gradually transforming one shared atmosphere.
+
+Two outputs were produced:
+
+- an explanatory video with country names and values;
+- an holographic loop where all clouds are already present and the globe rotates at constant speed.
+
+```{r load-packages}
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(stringr)
+library(scales)
+library(knitr)
+```
+
+## Project files
+
+All source and processed data are stored inside the project `data` directory.
+
+```{r project-paths}
+project_root <- normalizePath("..", winslash = "/", mustWork = TRUE)
+data_dir <- file.path(project_root, "data")
+dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
+
+raw_data_file <- file.path(data_dir, "owid_co2_emissions_raw.csv")
+eligible_data_file <- file.path(data_dir, "eligible_countries_mean_2020_2024.csv")
+artwork_data_file <- file.path(project_root, "artwork", "data", "all_countries_artwork_2020_2024.csv")
+
+legacy_raw_file <- "owid_co2_emissions_raw.csv"
+if (!file.exists(raw_data_file) && file.exists(legacy_raw_file)) {
+  file.rename(legacy_raw_file, raw_data_file)
+}
+```
+
+The resulting data structure is:
+
+```text
+data/
+├── owid_co2_emissions_raw.csv
+└── eligible_countries_mean_2020_2024.csv
+
+artwork/data/
+└── all_countries_artwork_2020_2024.csv
+```
+
+## Data preparation
+
+The source dataset contains annual observations for countries, regions and aggregate entities. We retain only the variables required by the analysis and locations with a valid three-letter ISO code.
+
+```{r import-and-clean}
+co2_raw <- read_csv(raw_data_file, show_col_types = FALSE)
+
+country_data <- co2_raw |>
+  select(country, iso_code, year, population, co2, co2_per_capita, cumulative_co2) |>
+  filter(!is.na(iso_code), str_detect(iso_code, "^[A-Z]{3}$")) |>
+  arrange(country, year)
+
+glimpse(country_data)
+```
+
+The dataset covers `r min(country_data$year, na.rm = TRUE)` to `r max(country_data$year, na.rm = TRUE)` and contains `r n_distinct(country_data$iso_code)` ISO-coded locations.
+
+# Challenge 1: Which period should represent each country?
+
+A single year may reflect temporary economic or energy-related fluctuations. The artwork therefore uses the mean of the years from 2020 to 2024.
+
+$$
+\overline{CO_{2,i}} = \frac{1}{5}\sum_{t=2020}^{2024} CO_{2,i,t}
+$$
+
+Cumulative emissions are a stock, so their latest value is retained rather than averaged.
+
+```{r country-summary}
+latest_year <- max(country_data$year, na.rm = TRUE)
+period_start <- latest_year - 4
+expected_years <- 5
+
+country_summary <- country_data |>
+  filter(between(year, period_start, latest_year)) |>
+  group_by(country, iso_code) |>
+  summarise(
+    AvailableYears = n_distinct(year),
+    PopulationYears = sum(!is.na(population)),
+    AnnualCO2Years = sum(!is.na(co2)),
+    CO2PerCapitaYears = sum(!is.na(co2_per_capita)),
+    CumulativeCO2Years = sum(!is.na(cumulative_co2)),
+    PopulationMean = mean(population, na.rm = TRUE),
+    AnnualCO2Mean = mean(co2, na.rm = TRUE),
+    CO2PerCapitaMean = mean(co2_per_capita, na.rm = TRUE),
+    CumulativeCO2End = cumulative_co2[which.max(year)],
+    .groups = "drop"
+  )
+```
+
+Countries are eligible when all required variables are available for the five-year period and mean population is at least one million.
+
+```{r eligible-countries}
+eligible_countries <- country_summary |>
+  filter(
+    AvailableYears == expected_years,
+    PopulationYears == expected_years,
+    AnnualCO2Years == expected_years,
+    CO2PerCapitaYears == expected_years,
+    CumulativeCO2Years == expected_years,
+    PopulationMean >= 1e6
+  ) |>
+  arrange(AnnualCO2Mean) |>
+  mutate(EmissionsRank = row_number())
+
+eligible_countries |>
+  select(country, PopulationMean, AnnualCO2Mean, CO2PerCapitaMean, CumulativeCO2End) |>
+  slice(c(1:5, (n() - 4):n())) |>
+  kable(digits = 2)
+```
+
+`r nrow(eligible_countries)` countries remain eligible.
+
+```{r emissions-distribution}
+ggplot(eligible_countries, aes(x = AnnualCO2Mean)) +
+  geom_histogram(bins = 30, fill = "#8B1E1E", colour = "white") +
+  scale_x_log10(labels = label_number()) +
+  labs(
+    title = "Distribution of mean national CO2 emissions",
+    subtitle = paste0(period_start, "-", latest_year),
+    x = "Mean annual CO2 emissions, log scale (Mt)",
+    y = "Countries"
+  ) +
+  theme_minimal()
+```
+
+# Challenge 2: How can emissions become persistent clouds?
+
+The visual encoding combines three indicators:
+
+| Indicator | Visual property | Transformation |
+|---|---|---|
+| Mean annual CO2 | Cloud size | `log1p()` |
+| Mean CO2 per person | Cloud opacity | Square root |
+| Cumulative CO2 | Cloud colour | `log1p()` |
+
+The transformations preserve order while preventing the largest values from hiding the remaining countries.
+
+```{r artwork-data}
+cloud_palette <- colorRamp(c("#B9D7E8", "#8A8580", "#6B1717"))
+
+artwork_countries <- eligible_countries |>
+  arrange(AnnualCO2Mean) |>
+  mutate(
+    VisitOrder = row_number(),
+    CloudSize = rescale(log1p(AnnualCO2Mean), to = c(0.05, 0.48)),
+    CloudOpacity = rescale(sqrt(CO2PerCapitaMean), to = c(0.18, 0.72)),
+    CumulativeIntensity = rescale(log1p(CumulativeCO2End), to = c(0, 1)),
+    CloudColour = rgb(cloud_palette(CumulativeIntensity), maxColorValue = 255),
+    StopSeconds = case_when(
+      VisitOrder <= 80 ~ 0.80,
+      VisitOrder <= 120 ~ 1.10,
+      VisitOrder <= 144 ~ 1.50,
+      TRUE ~ 2.30
+    ),
+    StartSecond = 4 + lag(cumsum(StopSeconds), default = 0),
+    EndSecond = StartSecond + StopSeconds
+  )
+```
+
+```{r cloud-encoding-plot}
+ggplot(artwork_countries, aes(x = VisitOrder, y = AnnualCO2Mean)) +
+  geom_point(aes(size = CloudSize, alpha = CloudOpacity, colour = CumulativeIntensity)) +
+  scale_y_log10(labels = label_number()) +
+  scale_colour_gradient(low = "#B9D7E8", high = "#6B1717") +
+  scale_size(range = c(1.5, 9)) +
+  scale_alpha(range = c(0.18, 0.72)) +
+  labs(
+    title = "Visual encoding of the persistent clouds",
+    x = "Countries ordered by emissions",
+    y = "Mean annual CO2 emissions, log scale (Mt)",
+    size = "Cloud size",
+    alpha = "Opacity",
+    colour = "Cumulative legacy"
+  ) +
+  theme_minimal()
+```
+
+# Challenge 3: How was the video produced?
+
+R exports one artwork table containing the values and visual parameters used by Blender.
+
+```{r export-data, include=FALSE}
+dir.create(dirname(artwork_data_file), recursive = TRUE, showWarnings = FALSE)
+
+write_csv(eligible_countries, eligible_data_file)
+write_csv(artwork_countries, artwork_data_file)
+```
+
+The Blender script reads the exported CSV:
+
+```python
+with DATA_FILE.open("r", encoding="utf-8-sig", newline="") as handle:
+    countries = list(csv.DictReader(handle))
+
+for row in countries:
+    size = float(row["CloudSize"])
+    opacity = float(row["CloudOpacity"])
+    colour = row["CloudColour"]
+```
+
+Latitude and longitude are transformed into positions on a sphere:
+
+```python
+def lat_lon_vector(latitude, longitude, radius):
+    lat = math.radians(float(latitude))
+    lon = math.radians(float(longitude))
+
+    return Vector((
+        radius * math.cos(lat) * math.cos(lon),
+        radius * math.cos(lat) * math.sin(lon),
+        radius * math.sin(lat)
+    ))
+```
+
+Each cloud is made from several irregular low-resolution spheres attached to the globe. In the explanatory video, the camera rotates towards every country and the clouds accumulate. The final render contains 5,836 frames at 30 fps, equivalent to approximately 194.5 seconds.
+
+```python
+cloud.scale = (0.001, 0.001, 0.001)
+cloud.keyframe_insert("scale", frame=start_frame)
+
+cloud.scale = (1.0, 1.0, 1.0)
+cloud.keyframe_insert("scale", frame=end_frame)
+```
+
+The holographic version removes labels and transitions. All clouds are visible immediately and the complete globe performs one constant 360-degree rotation in 24 seconds.
+
+```python
+scene.frame_start = 1
+scene.frame_end = 721
+
+globe.rotation_euler = (math.radians(-8), 0, 0)
+globe.keyframe_insert("rotation_euler", frame=1)
+
+globe.rotation_euler = (math.radians(-8), 0, math.tau)
+globe.keyframe_insert("rotation_euler", frame=721)
+```
+
+The holographic render contains 720 frames at 30 fps, equivalent to approximately to 24 seconds.
+
+# Challenge 4: How was the music generated?
+
+The long-form soundtrack is synchronized with the country sequence. Annual emissions affect intensity, per-capita emissions affect pitch and cumulative emissions affect the lower harmonic layer.
+
+```python
+intensity = rescale(
+    annual_co2,
+    annual_min,
+    annual_max,
+    0.016,
+    0.070,
+    math.log1p
+)
+
+pitch = nearest(
+    rescale(co2_per_capita, per_capita_min, per_capita_max, 57, 78, math.sqrt),
+    pentatonic_scale
+)
+```
+
+The holographic soundtrack is a separate 24-second seamless loop.
+
+```python
+def loop_frequency(midi_note):
+    target = 440.0 * 2.0 ** ((midi_note - 69.0) / 12.0)
+    return round(target * LOOP_SECONDS) / LOOP_SECONDS
+```
+
+## Final outputs
+
+The project produces:
+
+```text
+data/
+├── owid_co2_emissions_raw.csv
+└── eligible_countries_mean_2020_2024.csv
+
+artwork/data/
+└── all_countries_artwork_2020_2024.csv
+
+artwork/audio/
+├── video-audio.wav
+└── loop-audio.wav
+
+artwork/video/
+├── data-art-carbon-journey.mp4
+└── data-art-carbon-journey-hologram.mp4
+```
+
+> **159 countries. Different contributions. One shared atmosphere.**
