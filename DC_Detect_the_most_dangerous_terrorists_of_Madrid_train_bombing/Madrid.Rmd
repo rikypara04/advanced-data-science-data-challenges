@@ -1,0 +1,195 @@
+---
+title: "Madrid train bombing network"
+author: "Riccardo Paravano"
+output:
+  prettydoc::html_pretty:
+    theme: cayman
+editor_options:
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = FALSE, echo = TRUE, eval = TRUE,
+                      message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+## Introduction
+
+This analysis studies a network of people associated with the Madrid train bombing. Each person is a node, and each tie records a connection with a weight from 1 to 4. We compare connection patterns and use clustering to group people with similar patterns.
+
+## Data preparation
+
+```{r load-packages}
+library(tidyverse)
+library(igraph)
+library(ggraph)
+library(knitr)
+```
+
+```{r import-data}
+nodes_raw <- read_csv(
+  "nodes.csv",
+  locale = locale(encoding = "Latin1"),
+  show_col_types = FALSE
+)
+ties_raw <- read_csv("ties.csv", show_col_types = FALSE)
+
+nodes <- nodes_raw |>
+  mutate(id = row_number(), vertex_id = as.character(row_number()))
+
+ties <- ties_raw |>
+  transmute(
+    from = as.character(x),
+    to = as.character(y),
+    weight = as.numeric(weight)
+  )
+
+terrorist_graph <- graph_from_data_frame(
+  d = ties,
+  directed = FALSE,
+  vertices = nodes |>
+    transmute(name = vertex_id, id, terrorist = name)
+)
+```
+
+```{r network-summary}
+network_summary <- tibble(
+  People = vcount(terrorist_graph),
+  Ties = ecount(terrorist_graph),
+  Isolated = sum(degree(terrorist_graph) == 0)
+)
+
+network_summary |>
+  kable()
+```
+
+# Challenge 1: Find similar and dissimilar individuals
+
+CHALLENGE: "Use similarity among pairs of terrorists to detect the most similar and most dissimilar individuals"
+
+We compare the weighted tie profiles using Pearson correlation. A value close to 1 means two profiles are similar; a negative value means they tend to differ. Isolated people are excluded because their profiles contain no ties.
+
+```{r calculate-similarity}
+A <- as.matrix(as_adjacency_matrix(
+  terrorist_graph,
+  attr = "weight",
+  sparse = FALSE
+))
+
+active_positions <- which(rowSums(A) > 0)
+active_ids <- as.integer(V(terrorist_graph)$name[active_positions])
+A_active <- A[active_positions, active_positions, drop = FALSE]
+dimnames(A_active) <- list(as.character(active_ids), as.character(active_ids))
+
+similarity_matrix <- cor(A_active, method = "pearson")
+similarity_matrix[!is.finite(similarity_matrix)] <- 0
+diag(similarity_matrix) <- 1
+
+similarity <- as.data.frame(as.table(similarity_matrix),
+                            responseName = "Similarity") |>
+  transmute(
+    id_from = as.integer(as.character(Var1)),
+    id_to = as.integer(as.character(Var2)),
+    Similarity
+  ) |>
+  filter(id_from < id_to) |>
+  left_join(nodes |> transmute(id_from = id, Person1 = name), by = "id_from") |>
+  left_join(nodes |> transmute(id_to = id, Person2 = name), by = "id_to") |>
+  select(Person1, Person2, Similarity)
+```
+
+The five most similar pairs are:
+
+```{r most-similar-pairs}
+similarity |>
+  arrange(desc(Similarity)) |>
+  slice_head(n = 5) |>
+  kable(digits = 3)
+```
+
+Abddenabi Koujma and Anuar Asri Rifaat have identical profiles: each has one recorded tie, to Abderrahim Zbakh.
+
+The five most different pairs are:
+
+```{r most-dissimilar-pairs}
+similarity |>
+  arrange(Similarity) |>
+  slice_head(n = 5) |>
+  kable(digits = 3)
+```
+
+# Challenge 2: Discover terrorist cells
+
+CHALLENGE: "Use clustering and dissimilarity as distance to discover the terrorist cells and highlight the cells in the terrorist network using different colors"
+
+We use average-linkage clustering with distance equal to one minus the profile similarity. We divide the connected people into four groups. Isolated people remain separate.
+
+```{r cluster-people}
+dissimilarity <- 1 - similarity_matrix
+diag(dissimilarity) <- 0
+cluster_tree <- hclust(as.dist(dissimilarity), method = "average")
+number_of_cells <- 4
+cell_id <- cutree(cluster_tree, k = number_of_cells)
+
+cell_assignments <- tibble(
+  id = as.integer(names(cell_id)),
+  cell = as.integer(cell_id)
+)
+
+cell_membership <- nodes |>
+  left_join(cell_assignments, by = "id") |>
+  mutate(Cell = if_else(is.na(cell), "Isolated", paste0("Cell ", cell))) |>
+  select(id, Person = name, Cell)
+```
+
+The number of people in each group is:
+
+```{r cell-sizes}
+cell_membership |>
+  count(Cell, name = "People") |>
+  arrange(Cell) |>
+  kable()
+```
+
+The table shows which people belong to each group:
+
+```{r cell-membership}
+cell_membership |>
+  arrange(Cell, Person) |>
+  select(Person, Cell) |>
+  kable()
+```
+
+The network plot colors people by group. Node size shows the number of direct ties, and labels identify the ten people with the most ties.
+
+```{r clustered-network, fig.width=10, fig.height=8}
+V(terrorist_graph)$Cell <- cell_membership$Cell[
+  match(as.integer(V(terrorist_graph)$name), cell_membership$id)
+]
+V(terrorist_graph)$Degree <- degree(terrorist_graph)
+top_ids <- nodes$id[order(V(terrorist_graph)$Degree, decreasing = TRUE)][1:10]
+V(terrorist_graph)$label <- if_else(
+  as.integer(V(terrorist_graph)$name) %in% top_ids,
+  V(terrorist_graph)$terrorist,
+  ""
+)
+
+set.seed(123)
+ggraph(terrorist_graph, layout = "fr") +
+  geom_edge_link(aes(edge_width = weight), colour = "grey75", alpha = 0.5) +
+  geom_node_point(aes(colour = Cell, size = Degree), alpha = 0.9) +
+  geom_node_text(aes(label = label), repel = TRUE, size = 3,
+                 show.legend = FALSE) +
+  scale_colour_manual(values = c(
+    "Cell 1" = "#E69F00",
+    "Cell 2" = "#56B4E9",
+    "Cell 3" = "#009E73",
+    "Cell 4" = "#CC79A7",
+    "Isolated" = "grey75"
+  )) +
+  scale_edge_width(range = c(0.2, 1.4), guide = "none") +
+  scale_size_continuous(range = c(2, 7)) +
+  labs(colour = "Group", size = "Direct ties") +
+  theme_graph()
+```
+

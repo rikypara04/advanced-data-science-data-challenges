@@ -1,0 +1,259 @@
+---
+title: "Interdisciplinarity and Autarchy in Science"
+author: "Riccardo Paravano"
+output:
+  prettydoc::html_pretty:
+    theme: cayman
+editor_options:
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = FALSE, echo = TRUE, eval = TRUE,
+                      message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+## Introduction
+
+This analysis studies citation flows between 30 scientific disciplines. A flow from one discipline to another records citations between their papers. The analysis looks at citations within the same discipline, compares observed flows with expected flows, and measures how varied each discipline's citation profile is.
+
+## Data preparation
+
+```{r load-packages}
+library(tidyverse)
+library(igraph)
+library(ggraph)
+library(knitr)
+```
+
+```{r import-data}
+disc <- scan("disciplines.txt", what = character(), sep = "\n", quiet = TRUE)
+size_disc <- scan("size.txt", what = numeric(), sep = "\n", quiet = TRUE)
+flow_values <- scan("flows.txt", what = numeric(), sep = ",", quiet = TRUE)
+
+ndisc <- length(disc)
+F <- matrix(flow_values, nrow = ndisc, ncol = ndisc)
+dimnames(F) <- list(disc, disc)
+
+stopifnot(length(size_disc) == ndisc, nrow(F) == ndisc, ncol(F) == ndisc)
+```
+
+# Challenge 1: Self-citing and cited disciplines
+
+CHALLENGE: "What are the most self-citing disciplines? And the most cited ones?"
+
+The diagonal of the matrix contains citations within the same discipline. The tables show both total counts and counts per paper, since larger disciplines can have larger totals. The final two tables show incoming citations, including citations from the same discipline.
+
+```{r flow-summary}
+flow_summary <- tibble(
+  Discipline = disc,
+  Papers = size_disc,
+  WithinDiscipline = diag(F),
+  SelfPerPaper = diag(F) / size_disc,
+  TotalReceived = colSums(F),
+  ReceivedPerPaper = colSums(F) / size_disc
+)
+```
+
+The five largest within-discipline flows are:
+
+```{r top-self-citations}
+flow_summary |>
+  arrange(desc(WithinDiscipline)) |>
+  slice_head(n = 5) |>
+  select(Discipline, `Within-discipline citations` = WithinDiscipline) |>
+  kable(digits = 0)
+```
+
+The five largest within-discipline flows per paper are:
+
+```{r top-self-per-paper}
+flow_summary |>
+  arrange(desc(SelfPerPaper)) |>
+  slice_head(n = 5) |>
+  select(Discipline, `Within-discipline citations per paper` = SelfPerPaper) |>
+  kable(digits = 3)
+```
+
+The five highest total incoming citation flows are:
+
+```{r top-cited}
+flow_summary |>
+  arrange(desc(TotalReceived)) |>
+  slice_head(n = 5) |>
+  select(Discipline, `Citations received` = TotalReceived) |>
+  kable(digits = 0)
+```
+
+The five highest incoming citation flows per paper are:
+
+```{r top-cited-per-paper}
+flow_summary |>
+  arrange(desc(ReceivedPerPaper)) |>
+  slice_head(n = 5) |>
+  select(Discipline, `Citations received per paper` = ReceivedPerPaper) |>
+  kable(digits = 3)
+```
+
+Clinical Medicine has the largest within-discipline flow by total count. Astronomy and Astrophysics has the largest within-discipline flow per paper. Clinical Medicine receives the largest total incoming flow, while Basic Life Sciences has the largest incoming flow per paper.
+
+# Challenge 2: Compare observed and expected flows
+
+CHALLENGE: "Normalize the flows by comparing observed and expected flows (see note below)"
+
+For each pair of disciplines, the expected flow is based on the total citations sent by the first discipline and received by the second. Positive X-test values mean more citations were observed than expected; negative values mean fewer. The G-test values are another measure of the difference.
+
+```{r normalize-flows}
+out_flow <- rowSums(F)
+in_flow <- colSums(F)
+total_flow <- sum(F)
+
+E <- outer(out_flow, in_flow) / total_flow
+X <- (F - E) / sqrt(E)
+
+G <- matrix(0, nrow = ndisc, ncol = ndisc,
+            dimnames = list(disc, disc))
+positive_flows <- F > 0
+G[positive_flows] <- F[positive_flows] *
+  log(F[positive_flows] / E[positive_flows])
+
+normalized_flows <- as.data.frame(as.table(X), responseName = "X") |>
+  transmute(From = as.character(Var1),
+            To = as.character(Var2),
+            X = X) |>
+  left_join(
+    as.data.frame(as.table(G), responseName = "G") |>
+      transmute(From = as.character(Var1),
+                To = as.character(Var2),
+                G = G),
+    by = c("From", "To")
+  ) |>
+  filter(From != To)
+```
+
+The largest positive X-test values are flows that exceed expectation the most:
+
+```{r largest-positive-flows}
+normalized_flows |>
+  arrange(desc(X)) |>
+  slice_head(n = 5) |>
+  select(From, To, X, G) |>
+  kable(digits = 2)
+```
+
+The largest negative X-test values are flows that fall below expectation the most:
+
+```{r largest-negative-flows}
+normalized_flows |>
+  arrange(X) |>
+  slice_head(n = 5) |>
+  select(From, To, X, G) |>
+  kable(digits = 2)
+```
+
+For example, the flow from Management and Planning to Economics and Business is much higher than expected. The flow from Clinical Medicine to Physics and Materials Science is much lower than expected.
+
+# Challenge 3: Visualize the normalized flow network
+
+CHALLENGE: "Visualize the normalized flow network using one of the tests"
+
+The plot shows the strongest 5% of cross-discipline X-test flows. Arrows show citation direction. Orange edges are above expectation, and blue edges are below expectation. The labels use short codes to keep the plot readable.
+
+```{r normalized-network, fig.width=10, fig.height=8}
+x_cutoff <- quantile(abs(normalized_flows$X), probs = 0.95)
+
+plot_edges <- normalized_flows |>
+  filter(abs(X) >= x_cutoff) |>
+  mutate(Direction = if_else(X > 0,
+                             "More than expected",
+                             "Less than expected"),
+         Strength = abs(X)) |>
+  transmute(from = From, to = To, X, Direction, Strength)
+
+plot_vertices <- tibble(
+  name = disc,
+  Code = sprintf("D%02d", seq_along(disc))
+)
+
+flow_graph <- graph_from_data_frame(
+  d = plot_edges,
+  directed = TRUE,
+  vertices = plot_vertices
+)
+
+ggraph(flow_graph, layout = "circle") +
+  geom_edge_link(
+    aes(edge_width = Strength, edge_colour = Direction),
+    arrow = grid::arrow(length = grid::unit(2, "mm"), type = "closed"),
+    end_cap = circle(2, "mm"),
+    alpha = 0.75
+  ) +
+  geom_node_point(size = 3, colour = "grey25") +
+  geom_node_text(aes(label = Code), repel = TRUE, size = 3) +
+  scale_edge_colour_manual(values = c(
+    "More than expected" = "darkorange2",
+    "Less than expected" = "steelblue3"
+  )) +
+  scale_edge_width(range = c(0.3, 1.8)) +
+  labs(edge_colour = "Flow", edge_width = "Absolute X-test") +
+  theme_graph()
+```
+
+The codes used in the network are:
+
+```{r network-key}
+plot_vertices |>
+  select(Code, Discipline = name) |>
+  kable()
+```
+
+# Challenge 4: Find interdisciplinary disciplines
+
+CHALLENGE: "Discover the most interdisciplinary disciplines using Rao quadratic entropy"
+
+Rao quadratic entropy compares a discipline's outgoing citation shares with the differences between the disciplines it cites. Here, those differences are based on how dissimilar the disciplines' own citation profiles are. A higher score means citations are spread across disciplines with more different profiles.
+
+```{r rao-entropy}
+profile_length <- sqrt(rowSums(F^2))
+profile_denominator <- outer(profile_length, profile_length)
+profile_dot_products <- tcrossprod(F)
+
+cosine_similarity <- matrix(0, nrow = ndisc, ncol = ndisc,
+                            dimnames = list(disc, disc))
+valid_profiles <- profile_denominator > 0
+cosine_similarity[valid_profiles] <-
+  profile_dot_products[valid_profiles] / profile_denominator[valid_profiles]
+diag(cosine_similarity) <- 1
+
+dissimilarity <- 1 - cosine_similarity
+diag(dissimilarity) <- 0
+
+outgoing_shares <- F / rowSums(F)
+rao <- vapply(seq_len(ndisc), function(i) {
+  p <- outgoing_shares[i, ]
+  sum(outer(p, p) * dissimilarity)
+}, numeric(1))
+
+rao_results <- tibble(Discipline = disc, Rao = rao)
+```
+
+The disciplines with the highest scores have the most varied citation profiles in this network:
+
+```{r top-rao}
+rao_results |>
+  arrange(desc(Rao)) |>
+  slice_head(n = 5) |>
+  kable(digits = 3)
+```
+
+The five lowest scores are:
+
+```{r bottom-rao}
+rao_results |>
+  arrange(Rao) |>
+  slice_head(n = 5) |>
+  kable(digits = 3)
+```
+
+General and Industrial Engineering has the highest Rao score. Clinical Medicine has the lowest. The score describes how varied each discipline's citation profile is; it does not identify the reason for that pattern.
+

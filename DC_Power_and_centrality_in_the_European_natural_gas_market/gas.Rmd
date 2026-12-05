@@ -1,0 +1,213 @@
+---
+title: "Power and centrality in the European natural gas market"
+author: "Riccardo Paravano"
+output:
+  prettydoc::html_pretty:
+    theme: cayman
+editor_options:
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = FALSE, echo = TRUE, eval = TRUE, warning = FALSE, message = FALSE, fig.align = "center")
+```
+
+## Introduction
+
+This analysis studies a network of European gas pipelines. Countries are nodes, and pipes are edges. Each pipe has a weight based on cumulative gas flow. The network has 41 countries and 69 pipes.
+
+![European natural gas pipeline network](iea.png)
+
+## Data preparation
+
+```{r load-packages}
+library(tidyverse)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(knitr)
+```
+
+```{r import-data}
+gas <- read_graph("gas.xml", format = "graphml")
+gas <- delete_vertex_attr(gas, "id")
+
+network_summary <- tibble(
+  Countries = vcount(gas),
+  Pipes = ecount(gas),
+  Components = components(gas)$no
+)
+
+network_summary |>
+  kable()
+```
+
+# Challenge 1: Compare Katz centrality and power
+
+CHALLENGE: "On the gas network, compute and compare Katz centrality and power."
+
+**Katz centrality** rewards a country for links to other well-connected countries. Longer paths contribute less. **Power** is a second score calculated with the power function below, using the pipeline weights.
+
+```{r power-function}
+power <- function(A, t = 6) {
+  n <- nrow(A)
+  x0 <- rep(0, n)
+  x1 <- rep(1, n)
+  x2 <- rep(1, n)
+  diff <- 1
+  eps <- 1 / 10^t
+  iter <- 0
+
+  while (diff > eps) {
+    x0 <- x1
+    x1 <- x2
+    x2 <- as.vector((1 / x2) %*% A)
+    diff <- sum(abs(x2 - x0))
+    iter <- iter + 1
+  }
+
+  alpha <- sum((1 / x2) * A[, 1]) / x2[1]
+  x2 <- sqrt(alpha) * x2
+
+  list(vector = x2, iter = iter)
+}
+```
+
+We calculate Katz centrality from the weighted pipe matrix. The power score uses the same matrix with a small diagonal adjustment, as specified by the challenge.
+
+```{r calculate-scores}
+A <- as.matrix(as_adjacency_matrix(gas, sparse = FALSE, attr = "weight"))
+rho <- max(Mod(eigen(A)$values))
+katz_alpha <- 0.85 / rho
+katz <- alpha_centrality(gas, alpha = katz_alpha, exo = 1)
+
+n <- vcount(gas)
+damping <- 0.15
+A_power <- A + diag(damping, n)
+power_result <- power(A_power, t = 6)
+power_scores <- power_result$vector
+
+V(gas)$Katz <- as.numeric(katz)
+V(gas)$Power <- as.numeric(power_scores)
+
+nodes <- as_data_frame(gas, what = "vertices")
+```
+
+The tables show the five highest-scoring countries for each measure.
+
+```{r top-katz}
+nodes |>
+  arrange(desc(Katz)) |>
+  select(Country = name, Code = short_name, Katz) |>
+  head(5) |>
+  kable(digits = 3, row.names = FALSE)
+```
+
+```{r top-power}
+nodes |>
+  arrange(desc(Power)) |>
+  select(Country = name, Code = short_name, Power) |>
+  head(5) |>
+  kable(digits = 2, row.names = FALSE)
+```
+
+Germany ranks first on both measures. Katz also ranks the Netherlands and Czech Republic highly, while the power scores place Italy and Slovak Republic near the top. The rankings are related but not identical: their Kendall correlation is about 0.62.
+
+```{r score-correlation}
+kendall_correlation <- cor(nodes$Katz, nodes$Power, method = "kendall")
+
+tibble(KendallCorrelation = kendall_correlation) |>
+  kable(digits = 3)
+```
+
+# Challenge 2: Find countries whose rankings differ
+
+CHALLENGE: "Identify powerful countries that are not central and central countries that are not powerful."
+
+For a simple comparison, we call a score high if it is at or above that measure's 75th percentile. The tables list the countries that are high on one measure but below that cutoff on the other.
+
+```{r compare-quartiles}
+katz_cutoff <- quantile(nodes$Katz, 0.75)
+power_cutoff <- quantile(nodes$Power, 0.75)
+
+powerful_not_central <- nodes |>
+  filter(Power >= power_cutoff, Katz < katz_cutoff) |>
+  arrange(desc(Power)) |>
+  select(Country = name, Code = short_name, Katz, Power)
+
+central_not_powerful <- nodes |>
+  filter(Katz >= katz_cutoff, Power < power_cutoff) |>
+  arrange(desc(Katz)) |>
+  select(Country = name, Code = short_name, Katz, Power)
+
+powerful_not_central |>
+  kable(digits = 3, row.names = FALSE, caption = "High power score, below the Katz cutoff")
+
+central_not_powerful |>
+  kable(digits = 3, row.names = FALSE, caption = "High Katz score, below the power cutoff")
+```
+
+Italy, Spain, Romania and Turkey have high power scores but fall below the Katz cutoff. Austria, Czech Republic, Poland and Russia are above the Katz cutoff but below the power cutoff. Germany is high on both measures.
+
+The scatterplot compares the two scores for every country. The dashed lines mark the 75th-percentile cutoffs.
+
+```{r score-scatterplot}
+nodes <- nodes |>
+  mutate(
+    ScoreGroup = case_when(
+      Katz >= katz_cutoff & Power >= power_cutoff ~ "High on both",
+      Power >= power_cutoff ~ "High power only",
+      Katz >= katz_cutoff ~ "High Katz only",
+      TRUE ~ "Below both"
+    )
+  )
+
+ggplot(nodes, aes(x = Katz, y = Power, color = ScoreGroup, label = short_name)) +
+  geom_point(size = 2.5) +
+  geom_text(check_overlap = TRUE, vjust = -0.6, size = 3) +
+  geom_vline(xintercept = katz_cutoff, linetype = "dashed") +
+  geom_hline(yintercept = power_cutoff, linetype = "dashed") +
+  labs(
+    title = "Katz centrality and power by country",
+    x = "Katz centrality",
+    y = "Power score",
+    color = "Score group"
+  ) +
+  theme_minimal()
+```
+
+These labels describe scores in this network. They are not direct measures of a country's political or economic power.
+
+# Challenge 3: Plot the network
+
+CHALLENGE: "Plot the network with node size proportional to power and centrality and edge width proportional to gas flow."
+
+Both plots use the same layout. Larger nodes have higher scores, and wider lines show pipes with greater recorded gas flow.
+
+```{r network-layout}
+gas_tbl <- as_tbl_graph(gas, directed = FALSE)
+set.seed(99)
+gas_layout <- create_layout(gas_tbl, layout = "lgl")
+```
+
+```{r network-by-katz, fig.width=10, fig.height=8}
+ggraph(gas_layout) +
+  geom_edge_link(aes(width = weight), alpha = 0.55, colour = "grey55") +
+  scale_edge_width(range = c(0.2, 2.5), name = "Gas flow") +
+  geom_node_point(aes(size = Katz), colour = "#2878B5") +
+  scale_size_continuous(range = c(2, 10), name = "Katz centrality") +
+  geom_node_text(aes(label = short_name), repel = TRUE, size = 3) +
+  labs(title = "Pipeline network: node size by Katz centrality") +
+  theme_graph()
+```
+
+```{r network-by-power, fig.width=10, fig.height=8}
+ggraph(gas_layout) +
+  geom_edge_link(aes(width = weight), alpha = 0.55, colour = "grey55") +
+  scale_edge_width(range = c(0.2, 2.5), name = "Gas flow") +
+  geom_node_point(aes(size = Power), colour = "#D55E00") +
+  scale_size_continuous(range = c(2, 10), name = "Power score") +
+  geom_node_text(aes(label = short_name), repel = TRUE, size = 3) +
+  labs(title = "Pipeline network: node size by power") +
+  theme_graph()
+```

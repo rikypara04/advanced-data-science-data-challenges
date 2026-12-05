@@ -1,0 +1,268 @@
+---
+title: "A Dolphin Social Network"
+author: "Riccardo Paravano"
+output:
+  prettydoc::html_pretty:
+    theme: cayman
+editor_options:
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache = FALSE, echo = TRUE, eval = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+## Introduction
+
+This analysis uses a network of 62 dolphins and 159 ties from Doubtful Sound. It asks what the ties mean, how central each dolphin is, and how the four centrality measures relate.
+
+## Data preparation
+
+```{r load-packages}
+library(tidyverse)
+library(igraph)
+library(corrplot)
+library(knitr)
+```
+
+
+
+```{r import-data}
+nodes_raw <- read_csv("dolphin_nodes.csv", show_col_types = FALSE)
+edges_raw <- read_csv("dolphin_edges.csv", show_col_types = FALSE)
+
+nodes <- nodes_raw |>
+  mutate(id = row_number()) |>
+  select(id, name, sex)
+
+edges <- edges_raw |>
+  transmute(from = nodes$name[x], to = nodes$name[y])
+
+dolphin <- graph_from_data_frame(
+  d = edges,
+  directed = FALSE,
+  vertices = nodes |>
+    select(name, id, sex)
+)
+```
+
+
+
+```{r network-summary}
+network_summary <- tibble(
+  Nodes = vcount(dolphin),
+  Ties = ecount(dolphin),
+  Components = components(dolphin)$no,
+  Female = sum(V(dolphin)$sex == "F"),
+  Male = sum(V(dolphin)$sex == "M"),
+  UnknownSex = sum(V(dolphin)$sex == "U")
+)
+
+network_summary |>
+  kable()
+```
+
+The network is connected, so we can calculate closeness for every dolphin.
+
+# Challenge 1: Are tied dolphins friends or lovers?
+
+CHALLENGE: "Are tied dolphins friends or lovers?"
+
+The file records which dolphins often associated, but not what they did together. It cannot label a tie as friendship or mating. We can check one clue: whether ties more often join dolphins of the same sex.
+
+```{r sex-mixing-counts}
+edge_sex <- edges_raw |>
+  mutate(
+    Sex1 = nodes$sex[x],
+    Sex2 = nodes$sex[y],
+    TieType = case_when(
+      Sex1 == "U" | Sex2 == "U" ~ "At least one unknown",
+      Sex1 == "F" & Sex2 == "F" ~ "Female-female",
+      Sex1 == "M" & Sex2 == "M" ~ "Male-male",
+      TRUE ~ "Female-male"
+    )
+  )
+
+edge_mix_summary <- edge_sex |>
+  count(TieType) |>
+  mutate(Percent = 100 * n / sum(n)) |>
+  arrange(desc(n))
+
+edge_mix_summary |>
+  kable(digits = 1, col.names = c("Tie type", "Number of ties", "Percent of all ties"))
+```
+
+The table counts female-female, male-male, and female-male ties. Ties involving unknown sex are listed separately.
+
+```{r same-sex-permutation}
+known_nodes <- which(nodes$sex %in% c("F", "M"))
+known_edge_rows <- which(
+  nodes$sex[edges_raw$x] %in% c("F", "M") &
+    nodes$sex[edges_raw$y] %in% c("F", "M")
+)
+known_edge_from <- edges_raw$x[known_edge_rows]
+known_edge_to <- edges_raw$y[known_edge_rows]
+
+observed_same_sex <- mean(
+  nodes$sex[known_edge_from] == nodes$sex[known_edge_to]
+)
+same_sex_ties <- sum(
+  nodes$sex[known_edge_from] == nodes$sex[known_edge_to]
+)
+
+set.seed(2026)
+B <- 99999L
+null_same_sex <- replicate(B, {
+  permuted_sex <- nodes$sex
+  permuted_sex[known_nodes] <- sample(permuted_sex[known_nodes])
+  mean(permuted_sex[known_edge_from] == permuted_sex[known_edge_to])
+})
+
+same_sex_test <- tibble(
+  KnownSexTies = length(known_edge_rows),
+  SameSexTies = same_sex_ties,
+  ObservedSameSexPercent = 100 * observed_same_sex,
+  NullExpectedSameSexPercent = 100 * mean(null_same_sex),
+  PermutationP = (1 + sum(null_same_sex >= observed_same_sex)) / (B + 1)
+)
+
+same_sex_test |>
+  kable(digits = 3)
+```
+
+Among the 148 ties with both sexes known, 104 (70.3%) are same-sex ties. In 99,999 random reshuffles of the 25 female and 33 male labels, the average same-sex share is about 50.1%; only about 3 reshuffles produce a share this high or higher. This suggests same-sex ties are more common in this network. It still cannot tell us whether any particular pair are friends or lovers; the data do not record mating or other behavior.
+
+# Challenge 2: Compare centrality measures
+
+CHALLENGE: "Compute degree, closeness, betweenness and PageRank on the network. Are female dolphins significantly performing better than male ones on these metrics?"
+
+- **Degree** counts direct ties.
+- **Closeness** measures how near a dolphin is to all others along shortest paths.
+- **Betweenness** measures how often a dolphin lies on shortest paths between others.
+- **PageRank** gives more score to dolphins connected to other well-connected dolphins.
+
+```{r calculate-centralities}
+centralities <- tibble(
+  id = V(dolphin)$id,
+  Dolphin = V(dolphin)$name,
+  Sex = V(dolphin)$sex,
+  Degree = degree(dolphin, mode = "all"),
+  Closeness = closeness(dolphin, mode = "all", normalized = TRUE),
+  Betweenness = betweenness(dolphin, directed = FALSE, normalized = TRUE),
+  PageRank = page_rank(dolphin, directed = FALSE, damping = 0.85)$vector
+)
+
+centrality_measures <- c("Degree", "Closeness", "Betweenness", "PageRank")
+```
+
+Here are the ten dolphins with the most direct ties.
+
+```{r highest-degree-dolphins}
+centralities |>
+  arrange(desc(Degree), Dolphin) |>
+  select(Dolphin, Sex, all_of(centrality_measures)) |>
+  head(10) |>
+  kable(digits = 3)
+```
+
+To compare females and males, we shuffle the sex labels while keeping the group sizes fixed. Dolphins with unknown sex are omitted from this comparison. The adjustment accounts for testing four measures.
+
+```{r sex-comparison}
+centralities_fm <- centralities |>
+  filter(Sex %in% c("F", "M"))
+
+permutation_pvalue <- function(values, sex, B = 9999L) {
+  observed_difference <- mean(values[sex == "F"]) - mean(values[sex == "M"])
+
+  permuted_differences <- replicate(B, {
+    shuffled_sex <- sample(sex, replace = FALSE)
+    mean(values[shuffled_sex == "F"]) - mean(values[shuffled_sex == "M"])
+  })
+
+  (sum(abs(permuted_differences) >= abs(observed_difference)) + 1) / (B + 1)
+}
+
+set.seed(2026)
+
+sex_comparison <- tibble(Measure = centrality_measures) |>
+  rowwise() |>
+  mutate(
+    FemaleMean = mean(centralities_fm[[Measure]][centralities_fm$Sex == "F"]),
+    MaleMean = mean(centralities_fm[[Measure]][centralities_fm$Sex == "M"]),
+    MeanDifferenceFminusM = FemaleMean - MaleMean,
+    FemaleMedian = median(centralities_fm[[Measure]][centralities_fm$Sex == "F"]),
+    MaleMedian = median(centralities_fm[[Measure]][centralities_fm$Sex == "M"]),
+    PValue = permutation_pvalue(centralities_fm[[Measure]], centralities_fm$Sex)
+  ) |>
+  ungroup() |>
+  mutate(PValueHolm = p.adjust(PValue, method = "holm"))
+
+sex_comparison |>
+  kable(digits = 4)
+```
+
+Female averages are higher for all four measures, but none of the differences is statistically significant after adjustment. These scores describe prominence in this network, not overall success. The plot shows the score distributions; each panel has its own vertical scale.
+
+```{r centrality-by-sex-plot}
+centrality_long <- centralities_fm |>
+  pivot_longer(
+    cols = all_of(centrality_measures),
+    names_to = "Measure",
+    values_to = "Score"
+  )
+
+ggplot(centrality_long, aes(x = Sex, y = Score, color = Sex)) +
+  geom_boxplot(aes(group = Sex), width = 0.45, outlier.shape = NA, show.legend = FALSE) +
+  geom_jitter(width = 0.10, alpha = 0.60, size = 1.6, show.legend = FALSE) +
+  facet_wrap(~ Measure, scales = "free_y") +
+  scale_color_manual(values = c("F" = "#D55E00", "M" = "#0072B2")) +
+  labs(title = "Centrality scores by sex", x = "Sex", y = "Centrality score") +
+  theme_minimal()
+```
+
+# Challenge 3: Compare the centrality measures
+
+CHALLENGE: "Study the correlation among the four centrality measures and visualize it with the corrplot package."
+
+Pearson correlation compares the score values; Spearman correlation compares their rankings. The code displays both.
+
+```{r correlation-matrices}
+centrality_values <- centralities |>
+  select(all_of(centrality_measures))
+
+pearson_correlations <- cor(centrality_values, method = "pearson")
+spearman_correlations <- cor(centrality_values, method = "spearman")
+
+round(spearman_correlations, 2) |>
+  kable(caption = "Spearman rank correlations")
+```
+
+The two plots show how closely the measures move together. Positive values mean that higher scores on one measure tend to go with higher scores on another.
+
+```{r corrplots, fig.width=11, fig.height=5}
+old_par <- par(mfrow = c(1, 2), mar = c(0, 0, 2, 0))
+
+corrplot(
+  pearson_correlations,
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  tl.srt = 45,
+  number.cex = 0.75,
+  title = "Pearson correlation"
+)
+
+corrplot(
+  spearman_correlations,
+  method = "color",
+  type = "upper",
+  addCoef.col = "black",
+  tl.col = "black",
+  tl.srt = 45,
+  number.cex = 0.75,
+  title = "Spearman correlation"
+)
+```
+
+All pairs are positively correlated. Degree and PageRank are most alike (Spearman correlation about 0.99). Betweenness gives a different view because it measures how often a dolphin links shortest paths.
